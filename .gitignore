@@ -1,0 +1,35 @@
+# Build output
+*.iml
+.gradle/
+build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# IDE
+.idea/
+.vscode/
+
+# SECRETS - never commit
+*.jks
+*.keystore
+keystore.properties
+*.b64
+# Firebase config is decoded from the GOOGLE_SERVICES_JSON_BASE64 secret in CI. Never commit it.
+google-services.json
+# .firebaserc is committed: it holds only the project ID (not a secret).
+functions/node_modules/
+functions/lib/
+
+# Leftovers
+*.zip
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+.kotlin/
+.fleet/

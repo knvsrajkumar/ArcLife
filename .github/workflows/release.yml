@@ -1,0 +1,179 @@
+name: Release ARC LIFE (signed)
+
+# Publishes a signed APK + update.json as a GitHub Release.
+# Start it by pushing a tag that matches versionName, e.g.:
+#   git tag v1.0.0 && git push origin v1.0.0
+# or from the Actions tab with "Run workflow" and the tag name.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (e.g. v1.0.0). Must match versionName in app/build.gradle.kts.'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      KEYSTORE_B64: ${{ secrets.ARC_KEYSTORE_BASE64 }}
+      # The in-app update checker reads releases from this repository (or ARC_UPDATE_REPO if set).
+      ARC_UPDATE_REPO: ${{ vars.ARC_UPDATE_REPO }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Fail if an API key is committed
+        run: |
+          if grep -rnE 'gsk_[A-Za-z0-9]{20,}' --exclude-dir=.git --exclude-dir=build --exclude-dir=.gradle . ; then
+            echo "::error::A Groq API key (gsk_...) is in the repository. Remove it and rotate the key."
+            exit 1
+          fi
+          if git ls-files | grep -q "google-services.json"; then
+            echo "::error::google-services.json is committed. Remove it (git rm --cached) and use the GOOGLE_SERVICES_JSON secret."
+            exit 1
+          fi
+
+      - name: Check signing secrets exist
+        env:
+          P1: ${{ secrets.ARC_KEYSTORE_PASSWORD }}
+          P2: ${{ secrets.ARC_KEY_ALIAS }}
+          P3: ${{ secrets.ARC_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$P1" ] && [ -n "$P2" ] && [ -n "$P3" ]; then
+            echo "SIGNING=true" >> "$GITHUB_ENV"
+          else
+            echo "SIGNING=false" >> "$GITHUB_ENV"
+            echo "::notice::Signing secrets are missing (ARC_KEYSTORE_BASE64, ARC_KEYSTORE_PASSWORD, ARC_KEY_ALIAS, ARC_KEY_PASSWORD). The release steps are skipped; add them and run again (see README)."
+          fi
+
+      - name: Check tag matches versionName
+        run: |
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          echo "versionName=$VERSION_NAME versionCode=$VERSION_CODE tag=$TAG"
+          if [ "v$VERSION_NAME" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match versionName $VERSION_NAME in app/build.gradle.kts (expected v$VERSION_NAME)."
+            exit 1
+          fi
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Read app name for file names
+        run: |
+          SLUG=$(head -n1 branding/app_name.txt 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+          echo "APP_SLUG=${SLUG:-arc-life}" >> "$GITHUB_ENV"
+
+      - name: Write google-services.json from secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: bash .github/scripts/write-google-services.sh
+
+      - name: Apply branding (launcher icon from branding/icon.png)
+        run: bash branding/apply-branding.sh
+
+      - name: Unit tests
+        run: gradle --no-daemon testDebugUnitTest
+
+      - name: Prepare signing key
+        if: ${{ env.SIGNING == 'true' }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/arclife-release.jks"
+          echo "ARC_KEYSTORE_PATH=$RUNNER_TEMP/arclife-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        if: ${{ env.SIGNING == 'true' }}
+        env:
+          ARC_KEYSTORE_PASSWORD: ${{ secrets.ARC_KEYSTORE_PASSWORD }}
+          ARC_KEY_ALIAS: ${{ secrets.ARC_KEY_ALIAS }}
+          ARC_KEY_PASSWORD: ${{ secrets.ARC_KEY_PASSWORD }}
+        run: gradle --no-daemon assembleRelease
+
+      - name: Remove signing key from runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/arclife-release.jks"
+
+      - name: Check release APK size (max 50 MB)
+        if: ${{ env.SIGNING == 'true' }}
+        run: |
+          APK_FILE="$(ls app/build/outputs/apk/release/*.apk | head -1)"
+          BYTES=$(stat -c%s "$APK_FILE")
+          MB=$(awk "BEGIN { printf \"%.2f\", $BYTES / 1048576 }")
+          {
+            echo "## Release APK size: ${MB} MB"
+            echo ""
+            echo "Largest 15 files inside the APK (uncompressed bytes):"
+            echo '```'
+            unzip -l "$APK_FILE" | sed '1,3d;$d' | sed '$d' | sort -k1,1 -n -r | head -15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$BYTES" -gt $((50 * 1024 * 1024)) ]; then
+            echo "::error::Release APK is ${MB} MB, over the 50 MB limit. See docs/APP_SIZE.md."
+            exit 1
+          fi
+
+      - name: Verify the APK is signed
+        if: ${{ env.SIGNING == 'true' }}
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$(ls app/build/outputs/apk/release/*.apk | head -1)"
+
+      - name: Create update.json and release notes
+        if: ${{ env.SIGNING == 'true' }}
+        run: |
+          REPO="${ARC_UPDATE_REPO:-$GITHUB_REPOSITORY}"
+          APK="ARC_LIFE_v${VERSION_NAME}.apk"
+          cp "$(ls app/build/outputs/apk/release/*.apk | head -1)" "$APK"
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          NOTES_FILE="docs/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then cp "$NOTES_FILE" notes.md; else echo "ARC LIFE ${VERSION_NAME}" > notes.md; fi
+          # minSupportedVersionCode: raise it only when old versions must not keep running.
+          MIN_SUPPORTED=1
+          jq -n \
+            --argjson versionCode "$VERSION_CODE" \
+            --arg versionName "$VERSION_NAME" \
+            --arg apkUrl "https://github.com/${REPO}/releases/download/${TAG}/${APK}" \
+            --arg sha256 "$SHA" \
+            --rawfile notes notes.md \
+            --argjson minSupportedVersionCode "$MIN_SUPPORTED" \
+            '{versionCode:$versionCode, versionName:$versionName, apkUrl:$apkUrl, sha256:$sha256, notes:$notes, minSupportedVersionCode:$minSupportedVersionCode}' \
+            > update.json
+          cat update.json
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        if: ${{ env.SIGNING == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" update.json --clobber
+          else
+            gh release create "$TAG" "$APK" update.json --title "ARC LIFE $VERSION_NAME" --notes-file notes.md
+          fi
+
+      - name: Upload artifacts
+        if: ${{ env.SIGNING == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARC_LIFE-release-apk
+          path: |
+            ${{ env.APK }}
+            update.json

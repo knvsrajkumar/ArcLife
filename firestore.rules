@@ -1,0 +1,43 @@
+rules_version = '2';
+
+// ARC LIFE: every user can read and write only their own documents.
+// plan and planExpiry are written only by the server (Admin SDK / Cloud Functions / console),
+// and AI usage counters (users/{uid}/usage) are server-only too.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+    function serverFields() { return ['plan', 'planExpiry']; }
+
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      // Create: the client may not set plan or planExpiry.
+      allow create: if isOwner(uid)
+        && !request.resource.data.keys().hasAny(serverFields());
+      // Update: plan and planExpiry must stay exactly as they were.
+      allow update: if isOwner(uid)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(serverFields());
+      // Delete account: the owner may remove their own data (Settings > Account > Delete account).
+      allow delete: if isOwner(uid);
+
+      // Daily AI quota counters: read-only for the owner, written by Cloud Functions.
+      match /usage/{day} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+
+      // Logs and settings: food, water, workouts, sleep, weight, timetable, checklist, themes,
+      // settings, calendar, reminders, habits, and (only when the user turns on
+      // "Sync cycle data") cycle_periods / cycle_days.
+      match /{collection}/{docId} {
+        allow read, write: if isOwner(uid) && collection != 'usage';
+      }
+    }
+
+    // Everything else is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

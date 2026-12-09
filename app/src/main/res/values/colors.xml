@@ -1,0 +1,5 @@
+<resources>
+    <!-- Launcher icon backgrounds and the pre-Compose window colour (default theme navy). -->
+    <color name="arc_icon_background">#0A1630</color>
+    <color name="arc_window_background">#07122A</color>
+</resources>

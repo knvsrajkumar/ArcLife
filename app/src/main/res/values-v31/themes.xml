@@ -1,0 +1,13 @@
+<resources>
+    <!-- Android 12+ always shows a system launch screen first; make it the same navy and
+         icon as the in-app splash that follows. (Platform attributes; no extra library.) -->
+    <style name="Theme.ArcLife" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/arc_window_background</item>
+        <item name="android:colorBackground">@color/arc_window_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowSplashScreenBackground">@color/arc_window_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/arc_icon_background</item>
+    </style>
+</resources>
